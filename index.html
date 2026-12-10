@@ -274,6 +274,22 @@
               <input id="exchange_rate" type="number" min="0" step="0.01" placeholder="مثال: 34.50" class="w-full bg-slate-800/80 border border-slate-700 focus:border-teal-500 rounded-2xl px-4 py-3.5 text-base outline-none force-ltr">
             </div>
           </div>
+
+          <!-- صورة اختيارية -->
+          <div>
+            <label class="block text-slate-300 text-sm mb-2 font-medium">صورة / إيصال (اختياري)</label>
+            <input id="addImageInput" type="file" accept="image/*" class="hidden" onchange="onImagePicked(this, 'add')">
+            <div class="flex gap-2">
+              <button type="button" onclick="$('addImageInput').click()" class="flex-1 bg-slate-800/80 border border-slate-700 hover:border-teal-500 rounded-2xl py-3 text-sm font-bold text-teal-300 transition flex items-center justify-center gap-2">
+                <i class="fa-solid fa-camera"></i> إرفاق صورة
+              </button>
+              <button type="button" id="addImageClear" onclick="clearPickedImage('add')" title="إزالة الصورة" class="hidden px-4 rounded-2xl bg-slate-800/80 border border-slate-700 text-rose-400 hover:bg-slate-700">
+                <i class="fa-solid fa-xmark"></i>
+              </button>
+            </div>
+            <img id="addImagePreview" alt="" class="hidden mt-3 rounded-xl max-h-48 mx-auto border border-slate-700">
+          </div>
+
           <button onclick="addOperation()" id="submitBtn" class="w-full bg-gradient-to-r from-teal-600 to-teal-700 hover:from-teal-500 hover:to-teal-600 py-4 rounded-2xl font-bold text-lg shadow-lg shadow-teal-900/30 active:scale-[0.98] transition flex items-center justify-center gap-2 disabled:opacity-60">
             <i class="fa-solid fa-check"></i>
             تسجيل العملية
@@ -339,6 +355,11 @@
     </div>
   </div>
 
+  <!-- عارض الصورة (تكبير) -->
+  <div id="imageViewer" class="fixed inset-0 z-[80] hidden modal-bg flex items-center justify-center p-3" onclick="closeImageViewer()">
+    <img id="imageViewerImg" alt="" class="max-w-full max-h-full rounded-xl">
+  </div>
+
   <!-- Toast -->
   <div id="toast" class="fixed bottom-8 left-1/2 -translate-x-1/2 px-6 py-3.5 rounded-2xl text-white font-medium shadow-2xl flex items-center gap-3 z-[70] min-w-[260px] justify-center hidden toast-in">
     <i id="toastIcon" class="fa-solid fa-circle-check text-lg"></i>
@@ -353,6 +374,8 @@
     const PAGE_SIZE = 15;
     const TOKEN_KEY = "alajamy_token";
     const ROLE_KEY = "alajamy_role";
+    const MAX_IMG_SIDE = 1600;               // أكبر ضلع للصورة بعد التصغير (بكسل)
+    const MAX_IMG_FILE_BYTES = 25 * 1024 * 1024; // أكبر ملف نقبله قبل التصغير
 
     const FUND_NAMES = { gaziantep: "عنتاب", istanbul: "اسطنبول", aleppo: "حلب" };
     const FUND_CURRENCIES = {
@@ -384,6 +407,18 @@
     // رمز التعديل (يبقى في الذاكرة فقط أثناء جلسة التعديل)
     let pendingEditAction = null;
     let editPass = "";
+
+    // الصور
+    let pickedImage = { add: null, edit: null };  // { mime, data (base64), dataUrl }
+    let removeExistingImage = false;               // في وضع التعديل: حذف الصورة الحالية
+    let imageCache = {};                           // id العملية → data URL (بالذاكرة فقط)
+
+    // منع تكرار الإضافة عند إعادة المحاولة بعد انقطاع الإنترنت
+    let addRequest = { fp: "", id: "" };
+
+    // حماية من وصول ردّ قديم بعد ردّ أحدث
+    let loadCounter = 0;
+    let latestLoadSilent = true;
 
     let toastTimer = null;
 
@@ -427,6 +462,20 @@
         localStorage.setItem("alajamy_device_id", deviceId);
       }
       return deviceId;
+    }
+
+    function newRequestId() {
+      try {
+        if (window.crypto && typeof window.crypto.randomUUID === "function") return window.crypto.randomUUID();
+      } catch (e) { /* نكمل بالبديل */ }
+      return "R" + Date.now().toString(36) + Math.random().toString(36).slice(2, 12);
+    }
+
+    // يحوّل الأرقام العربية/الفارسية إلى لاتينية (للبحث)
+    function normalizeDigits(s) {
+      return String(s == null ? "" : s)
+        .replace(/[\u0660-\u0669]/g, function (d) { return String(d.charCodeAt(0) - 0x0660); })
+        .replace(/[\u06F0-\u06F9]/g, function (d) { return String(d.charCodeAt(0) - 0x06F0); });
     }
 
     function isAccountant() { return role === "accountant"; }
@@ -520,6 +569,12 @@
       currentFilter = null;
       currentTransaction = null;
       editPass = "";
+      imageCache = {};
+      removeExistingImage = false;
+      addRequest = { fp: "", id: "" };
+      clearPickedImage("add");
+      pickedImage.edit = null;
+      closeImageViewer();
       $("historyList").innerHTML = "";
       $("totalBalances").innerHTML = "";
       $("fundsSummary").innerHTML = "";
@@ -546,13 +601,25 @@
       }
     });
 
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape" && !$("imageViewer").classList.contains("hidden")) closeImageViewer();
+    });
+
     // ============================================================
     //  البيانات
     // ============================================================
     async function loadData(silent) {
+      const myLoad = ++loadCounter;
+      latestLoadSilent = !!silent;
       try {
         if (!silent) showToast("جاري التحميل...", false, true);
         const data = await api("list");
+
+        // وصل ردّ أحدث بعد هذا الطلب: نتجاهل هذا الردّ القديم
+        if (myLoad !== loadCounter) {
+          if (!silent && latestLoadSilent) $("toast").classList.add("hidden");
+          return;
+        }
 
         summary = data.summary || {};
         rawTransactions = data.transactions || [];
@@ -573,6 +640,10 @@
         renderFunds();
         if (!silent) showToast("تم التحديث");
       } catch (err) {
+        if (myLoad !== loadCounter) {
+          if (!silent && latestLoadSilent) $("toast").classList.add("hidden");
+          return;
+        }
         console.error(err);
         showToast(errorText(err), true);
       }
@@ -601,10 +672,10 @@
       if (unreadOnly && isAccountant()) list = list.filter(isUnread);
 
       if (searchQuery) {
-        const q = searchQuery.toLowerCase();
+        const q = normalizeDigits(searchQuery).toLowerCase();
         list = list.filter(op => {
-          const desc = (op.description || "").toLowerCase();
-          const notes = (op.notes || "").toLowerCase();
+          const desc = normalizeDigits(op.description || "").toLowerCase();
+          const notes = normalizeDigits(op.notes || "").toLowerCase();
           const fundName = (FUND_NAMES[op.fund] || op.fund || "").toLowerCase();
           const amountStr = String(op.amount || "");
           const currency = (op.currency || "").toLowerCase();
@@ -740,6 +811,7 @@
               ${unread ? '<span class="text-[10px] px-2 py-0.5 rounded-full bg-amber-500 text-slate-900 font-bold">جديد</span>' : ""}
               <span class="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">${esc(fundName)}</span>
               <span class="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 ${currencyClass(op.currency)}">${esc(op.currency)}</span>
+              ${op.has_image ? '<span class="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300" title="يوجد صورة مرفقة"><i class="fa-solid fa-paperclip"></i></span>' : ""}
             </div>
             <div class="text-xs text-slate-500">${formatDate(op.date)}</div>
             ${op.notes && op.notes.trim() !== "" ? `<div class="text-xs text-slate-400 mt-1.5 bg-slate-800/40 rounded-lg px-2.5 py-1 line-clamp-1">${esc(op.notes)}</div>` : ""}
@@ -840,6 +912,121 @@
     }
 
     // ============================================================
+    //  الصور: اختيار + تصغير + عرض
+    // ============================================================
+
+    // تصغير الصورة وتحويلها JPEG (تصير ~300-600KB بدل عدة ميغابايت)
+    function compressImage(file) {
+      return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          const w0 = img.naturalWidth || img.width;
+          const h0 = img.naturalHeight || img.height;
+          if (!w0 || !h0) return reject(new Error("تعذر قراءة الصورة"));
+          const scale = Math.min(1, MAX_IMG_SIDE / Math.max(w0, h0));
+          const w = Math.max(1, Math.round(w0 * scale));
+          const h = Math.max(1, Math.round(h0 * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d");
+          ctx.fillStyle = "#ffffff";   // خلفية بيضاء للصور الشفافة (PNG)
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
+          resolve({ mime: "image/jpeg", data: dataUrl.split(",")[1], dataUrl: dataUrl });
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error("تعذر قراءة الصورة (جرّب صورة JPG أو PNG)"));
+        };
+        img.src = url;
+      });
+    }
+
+    async function onImagePicked(input, ctx) {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      try {
+        if (file.size > MAX_IMG_FILE_BYTES) throw new Error("الصورة كبيرة جداً");
+        const img = await compressImage(file);
+        pickedImage[ctx] = img;
+        const preview = $(ctx + "ImagePreview");
+        preview.src = img.dataUrl;
+        preview.classList.remove("hidden");
+        const clr = $(ctx + "ImageClear");
+        if (clr) clr.classList.remove("hidden");
+      } catch (err) {
+        showToast(errorText(err), true);
+      }
+      input.value = "";
+    }
+
+    function clearPickedImage(ctx) {
+      pickedImage[ctx] = null;
+      const preview = $(ctx + "ImagePreview");
+      if (preview) { preview.removeAttribute("src"); preview.classList.add("hidden"); }
+      const clr = $(ctx + "ImageClear");
+      if (clr) clr.classList.add("hidden");
+    }
+
+    function toggleRemoveImage() {
+      removeExistingImage = !removeExistingImage;
+      const btn = $("removeImageBtn");
+      const box = $("editExistingImage");
+      if (btn) btn.textContent = removeExistingImage ? "تراجع" : "حذف";
+      if (box) box.classList.toggle("opacity-50", removeExistingImage);
+    }
+
+    function imageBoxHtml(op) {
+      const cached = imageCache[op.id];
+      if (cached) {
+        return `<img src="${cached}" alt="" class="max-h-64 mx-auto rounded-lg cursor-zoom-in" onclick="openImageViewer(this.src)">`;
+      }
+      return `<button type="button" onclick="loadTxImage()" class="text-teal-300 font-bold text-sm"><i class="fa-solid fa-image"></i> عرض الصورة</button>`;
+    }
+
+    async function loadTxImage() {
+      const op = currentTransaction;
+      if (!op) return;
+      const box = $("txImageBox");
+      if (!box) return;
+      box.innerHTML = `<i class="fa-solid fa-spinner fa-spin text-teal-400"></i>`;
+      try {
+        if (!imageCache[op.id]) {
+          const data = await api("get_image", { id: op.id });
+          if (!data.image || !data.image.data) throw new Error("تعذر تحميل الصورة");
+          imageCache[op.id] = `data:${data.image.mime || "image/jpeg"};base64,${data.image.data}`;
+        }
+        // قد يكون المستخدم أغلق النافذة أو فتح عملية ثانية أثناء التحميل
+        if (currentTransaction !== op) return;
+        const box2 = $("txImageBox");
+        if (box2) box2.innerHTML = imageBoxHtml(op);
+      } catch (err) {
+        if (err.code === "unauthorized") return;
+        if (currentTransaction !== op) return;
+        const box3 = $("txImageBox");
+        if (box3) {
+          box3.innerHTML = `<div class="text-rose-400 text-sm mb-2">${esc(errorText(err))}</div>
+            <button type="button" onclick="loadTxImage()" class="text-teal-300 font-bold text-sm"><i class="fa-solid fa-rotate-right"></i> إعادة المحاولة</button>`;
+        }
+      }
+    }
+
+    function openImageViewer(src) {
+      if (!src) return;
+      $("imageViewerImg").src = src;
+      $("imageViewer").classList.remove("hidden");
+    }
+
+    function closeImageViewer() {
+      $("imageViewer").classList.add("hidden");
+      $("imageViewerImg").removeAttribute("src");
+    }
+
+    // ============================================================
     //  Add Modal
     // ============================================================
     function openAddModal() {
@@ -860,6 +1047,8 @@
       currentTransaction = op;
       isEditMode = false;
       editPass = "";
+      pickedImage.edit = null;
+      removeExistingImage = false;
       renderModalView(op);
       $("txModal").classList.remove("hidden");
     }
@@ -868,6 +1057,8 @@
       currentTransaction = null;
       isEditMode = false;
       editPass = "";
+      pickedImage.edit = null;
+      removeExistingImage = false;
     }
     $("txModal").addEventListener("click", e => { if (e.target === $("txModal")) closeModal(); });
 
@@ -897,6 +1088,7 @@
         <div><div class="text-slate-400 text-xs mb-1">الوصف</div><div class="bg-slate-800/60 rounded-xl px-4 py-3 font-medium break-words">${esc(op.description) || "—"}</div></div>
         <div><div class="text-slate-400 text-xs mb-1">الملاحظات</div><div class="bg-slate-800/60 rounded-xl px-4 py-3 break-words">${op.notes && op.notes.trim() !== "" ? esc(op.notes) : "—"}</div></div>
         <div><div class="text-slate-400 text-xs mb-1">سعر الصرف</div><div class="bg-slate-800/60 rounded-xl px-4 py-3 force-ltr">${op.exchange_rate ? formatNumber(op.exchange_rate) : "—"}</div></div>
+        ${op.has_image ? `<div><div class="text-slate-400 text-xs mb-1">الصورة المرفقة</div><div id="txImageBox" class="bg-slate-800/60 rounded-xl p-3 text-center">${imageBoxHtml(op)}</div></div>` : ""}
       `;
     }
 
@@ -960,6 +1152,8 @@
     function enterEditMode() {
       if (!currentTransaction) return;
       isEditMode = true;
+      pickedImage.edit = null;
+      removeExistingImage = false;
       const op = currentTransaction;
       $("modalTitle").textContent = "تعديل العملية";
       $("viewActions").classList.add("hidden");
@@ -1009,6 +1203,24 @@
             <label class="block text-slate-400 text-xs mb-1">سعر الصرف</label>
             <input id="editExchangeRate" type="number" step="0.01" min="0" value="${esc(op.exchange_rate || "")}" class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 force-ltr" placeholder="اختياري">
           </div>
+          <div>
+            <label class="block text-slate-400 text-xs mb-1">الصورة (اختياري)</label>
+            ${op.has_image ? `
+              <div id="editExistingImage" class="flex items-center justify-between bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 mb-2 text-sm transition">
+                <span><i class="fa-solid fa-paperclip text-teal-400"></i> توجد صورة مرفقة</span>
+                <button type="button" id="removeImageBtn" onclick="toggleRemoveImage()" class="text-rose-400 font-bold">حذف</button>
+              </div>` : ""}
+            <input id="editImageInput" type="file" accept="image/*" class="hidden" onchange="onImagePicked(this, 'edit')">
+            <div class="flex gap-2">
+              <button type="button" onclick="$('editImageInput').click()" class="flex-1 bg-slate-800 border border-slate-700 hover:border-teal-500 rounded-xl py-2.5 text-sm font-bold text-teal-300 transition flex items-center justify-center gap-2">
+                <i class="fa-solid fa-camera"></i> ${op.has_image ? "استبدال الصورة" : "إضافة صورة"}
+              </button>
+              <button type="button" id="editImageClear" onclick="clearPickedImage('edit')" title="إلغاء الصورة الجديدة" class="hidden px-4 rounded-xl bg-slate-800 border border-slate-700 text-rose-400 hover:bg-slate-700">
+                <i class="fa-solid fa-xmark"></i>
+              </button>
+            </div>
+            <img id="editImagePreview" alt="" class="hidden mt-3 rounded-xl max-h-48 mx-auto border border-slate-700">
+          </div>
         </div>
       `;
       updateEditCurrencyOptions();
@@ -1016,6 +1228,8 @@
 
     function cancelEdit() {
       editPass = "";
+      pickedImage.edit = null;
+      removeExistingImage = false;
       if (currentTransaction) renderModalView(currentTransaction);
     }
 
@@ -1028,14 +1242,16 @@
       if (!description) { highlight($("editDescription")); return showToast("الوصف مطلوب", true); }
       if (!amount || amount <= 0) { highlight($("editAmount")); return showToast("أدخل مبلغ صحيح", true); }
 
+      const txId = currentTransaction.id;
+      const newImage = pickedImage.edit;
       const btn = $("saveEditBtn");
       const original = btn.innerHTML;
       btn.disabled = true;
-      btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> جاري الحفظ...`;
+      btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${newImage ? "جاري رفع الصورة..." : "جاري الحفظ..."}`;
 
       try {
         await api("edit", {
-          id: currentTransaction.id,
+          id: txId,
           editPassword: editPass,
           fund: $("editFund").value,
           currency: $("editCurrency").value,
@@ -1043,8 +1259,11 @@
           amount: amount,
           description: description,
           notes: $("editNotes").value.trim(),
-          exchange_rate: $("editExchangeRate").value ? Number($("editExchangeRate").value) : null
+          exchange_rate: $("editExchangeRate").value ? Number($("editExchangeRate").value) : null,
+          image: newImage ? { mime: newImage.mime, data: newImage.data } : null,
+          removeImage: !!removeExistingImage && !newImage
         });
+        delete imageCache[txId];   // الصورة قد تغيّرت
         showToast("تم تعديل العملية بنجاح");
         closeModal();
         await loadData(true);
@@ -1061,8 +1280,10 @@
       if (!currentTransaction || !currentTransaction.id) return showToast("لا يمكن حذف هذه العملية", true);
       if (!confirm("هل أنت متأكد من حذف هذه العملية؟\nلا يمكن التراجع.")) { editPass = ""; return; }
 
+      const txId = currentTransaction.id;
       try {
-        await api("delete", { id: currentTransaction.id, editPassword: editPass });
+        await api("delete", { id: txId, editPassword: editPass });
+        delete imageCache[txId];
         showToast("تم حذف العملية");
         closeModal();
         await loadData(true);
@@ -1083,17 +1304,24 @@
       const description = $("description").value.trim();
       const notes = $("notes").value.trim();
       const exchange_rate = $("exchange_rate").value ? Number($("exchange_rate").value) : null;
+      const image = pickedImage.add;
 
       if (!description) { highlight($("description")); return showToast("الوصف مطلوب", true); }
       if (!amount || amount <= 0) { highlight($("amount")); return showToast("أدخل مبلغ صحيح", true); }
 
+      // نفس البيانات = نفس requestId، فإذا انقطع الإنترنت بعد أن حفظ السيرفر
+      // وأعاد المستخدم المحاولة لا تتكرر العملية
+      const fingerprint = [fund, currency, type, amount, description, notes, exchange_rate, image ? image.data.length : 0].join("|");
+      if (addRequest.fp !== fingerprint) addRequest = { fp: fingerprint, id: newRequestId() };
+
       const btn = $("submitBtn");
       const original = btn.innerHTML;
       btn.disabled = true;
-      btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> جاري الحفظ...`;
+      btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${image ? "جاري رفع الصورة..." : "جاري الحفظ..."}`;
 
       try {
         await api("add", {
+          requestId: addRequest.id,
           deviceId: getDeviceId(),
           fund: fund,
           currency: currency,
@@ -1101,14 +1329,17 @@
           amount: amount,
           description: description,
           notes: notes,
-          exchange_rate: exchange_rate
+          exchange_rate: exchange_rate,
+          image: image ? { mime: image.mime, data: image.data } : null
         });
 
+        addRequest = { fp: "", id: "" };
         showToast(type === "income" ? `تم إيداع ${formatNumber(amount)}` : `تم خصم ${formatNumber(amount)}`);
         $("amount").value = "";
         $("description").value = "";
         $("notes").value = "";
         $("exchange_rate").value = "";
+        clearPickedImage("add");
         closeAddModal();
         await loadData(true);
       } catch (err) {
