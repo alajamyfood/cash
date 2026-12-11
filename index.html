@@ -1595,10 +1595,10 @@
       const toast = $("toast");
       $("toastMsg").textContent = msg;
       $("toastIcon").className = loading ? "fa-solid fa-spinner fa-spin text-lg" : isError ? "fa-solid fa-circle-exclamation text-lg" : "fa-solid fa-circle-check text-lg";
-      toast.className = `fixed bottom-8 left-1/2 -translate-x-1/2 px-6 py-3.5 rounded-2xl text-white font-medium shadow-2xl flex items-center gap-3 z-[70] min-w-[260px] justify-center toast-in ${isError ? "bg-rose-700" : "bg-teal-600"}`;
+      toast.className = `fixed bottom-8 left-1/2 -translate-x-1/2 px-6 py-3.5 rounded-2xl text-white font-medium shadow-2xl flex items-center gap-3 z-[70] min-w-[260px] max-w-[92vw] text-sm text-center justify-center toast-in ${isError ? "bg-rose-700" : "bg-teal-600"}`;
       toast.classList.remove("hidden");
       if (toastTimer) clearTimeout(toastTimer);
-      if (!loading) toastTimer = setTimeout(() => toast.classList.add("hidden"), 3500);
+      if (!loading) toastTimer = setTimeout(() => toast.classList.add("hidden"), isError ? 9000 : 3500);
     }
 
     function initApp() {
